@@ -12,7 +12,7 @@ sudo apt-get install -y build-essential patch xz-utils linux-headers-$(uname -r)
 
 mkdir -p uvc
 tar -xf /usr/src/linux-source-X.Y.tar.xz -C uvc --strip-components=5 --wildcards '*/drivers/media/usb/uvc/*'
-patch -p1 < uvc-modifications.patch
+patch -p1 --fuzz=0 < uvc-modifications.patch
 make -C /lib/modules/$(uname -r)/build M=$PWD/uvc modules
 
 sudo rmmod uvcvideo || true

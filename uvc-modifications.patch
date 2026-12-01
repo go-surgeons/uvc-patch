@@ -33,35 +33,145 @@ uvcvideo.h が GPL-2.0-only のため、パッチ全体を GPL-2.0-only で配�
 
 --- a/uvc/uvcvideo.h
 +++ b/uvc/uvcvideo.h
-@@ -51,7 +51,7 @@
+@@ -1,4 +1,9 @@
+ /* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Modified by Shingo Noguchi, 2026: USB camera compatibility quirks and
++ * in-driver stream recovery. Distributed under GPL-2.0-only; see
++ * uvc-modifications.patch at https://github.com/go-surgeons/uvc-patch
++ */
+ #ifndef _USB_VIDEO_H_
+ #define _USB_VIDEO_H_
+ 
+@@ -50,7 +55,7 @@
  #define DRIVER_VERSION		"1.1.1"
-
+ 
  /* Number of isochronous URBs. */
 -#define UVC_URBS		5
 +#define UVC_URBS		64
  /* Maximum number of packets per URB. */
  #define UVC_MAX_PACKETS		32
-
-@@ -82,3 +82,5 @@
+ 
+@@ -82,5 +87,18 @@
+ 
++/* Quirks added by this patch, allocated from the top bit downwards */
 +#define UVC_QUIRK_IGNORE_ZERO_MAXPSIZE	0x20000000
 +#define UVC_QUIRK_IGNORE_GET_CUR	0x40000000
-
- /* Format flags */
- #define UVC_FMT_FLAG_COMPRESSED		0x00000001
-@@ -83,5 +85,6 @@
++#define UVC_QUIRK_STREAM_RECOVERY	0x80000000
++
++/* stream->recovery.flags bit numbers */
++#define UVC_RECOVERY_ACTIVE	0	/* recovery work scheduled/running */
++#define UVC_RECOVERY_DEAD	1	/* gave up until next STREAMON */
++#define UVC_RECOVERY_INJECT	2	/* debugfs stall injection armed */
++#define UVC_RECOVERY_PENDING	3	/* recycled, awaiting payload to confirm */
++#define UVC_RECOVERY_RESYNC	4	/* drop payloads until next frame boundary */
++
  /* Format flags */
  #define UVC_FMT_FLAG_COMPRESSED		0x00000001
  #define UVC_FMT_FLAG_STREAM		0x00000002
 +#define UVC_FMT_FLAG_BSWAP16		0x00000004
  
-
+@@ -471,6 +489,36 @@
+ 	unsigned int frozen : 1;
+ 	struct uvc_video_queue queue;
+ 	struct workqueue_struct *async_wq;
++
++	/*
++	 * STREAM_RECOVERY quirk: in-driver stream stall recovery
++	 * (UVC_QUIRK_STREAM_RECOVERY / stream_recovery module param).
++	 */
++	struct {
++		struct work_struct work;
++		struct timer_list timer;
++		unsigned long flags;		/* UVC_RECOVERY_* bit numbers */
++		unsigned long last_complete;	/* jiffies of last decoded payload */
++		unsigned long grace_until;	/* no-frame watchdog muted until then */
++		int resync_fid;			/* FID latched while resyncing (-1 = none) */
++		unsigned int resync_bounds;	/* frame boundaries seen while resyncing */
++		unsigned long stall_jiffies;	/* when current stall was detected */
++		unsigned int rounds;		/* recovery rounds since last good frame */
++		bool enabled;			/* resolved at start_streaming */
++		/*
++		 * Cumulative recovery counters since device probe
++		 * (stream interface lifetime),
++		 * exposed read-only via debugfs "recovery_stats". Never
++		 * reset at STREAMON; observers diff two reads.
++		 */
++		struct {
++			atomic_t stalls_detected;
++			atomic_t recycle_attempts;
++			atomic_t recycle_recoveries;
++			atomic_t giveups;
++			atomic_t resync_drops_total;
++		} stats;
++	} recovery;
+ 	void (*decode)(struct uvc_urb *uvc_urb, struct uvc_buffer *buf,
+ 		       struct uvc_buffer *meta_buf);
+ 
+@@ -653,6 +701,9 @@
+ extern unsigned int uvc_dbg_param;
+ extern unsigned int uvc_timeout_param;
+ extern unsigned int uvc_hw_timestamps_param;
++extern int uvc_stream_recovery_param;
++extern unsigned int uvc_recovery_timeout_param;
++extern unsigned int uvc_recovery_settle_param;
+ 
+ #define uvc_dbg(_dev, flag, fmt, ...)					\
+ do {									\
+@@ -707,2 +758,3 @@
+ struct uvc_buffer *uvc_queue_get_current_buffer(struct uvc_video_queue *queue);
++void uvc_queue_rewind_current_buffer(struct uvc_video_queue *queue);
+ void uvc_queue_buffer_release(struct uvc_buffer *buf);
+@@ -738,6 +790,8 @@
+ int uvc_video_init(struct uvc_streaming *stream);
+ int uvc_video_suspend(struct uvc_streaming *stream);
+ int uvc_video_resume(struct uvc_streaming *stream, int reset);
++void uvc_video_recovery_init(struct uvc_streaming *stream);
++void uvc_video_recovery_cleanup(struct uvc_streaming *stream);
+ int uvc_video_start_streaming(struct uvc_streaming *stream);
+ void uvc_video_stop_streaming(struct uvc_streaming *stream);
+ int uvc_probe_video(struct uvc_streaming *stream,
 --- a/uvc/uvc_driver.c
 +++ b/uvc/uvc_driver.c
-@@ -313,7 +313,19 @@
+@@ -1,4 +1,9 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * Modified by Shingo Noguchi, 2026: USB camera compatibility quirks and
++ * in-driver stream recovery. Distributed under GPL-2.0-only; see
++ * uvc-modifications.patch at https://github.com/go-surgeons/uvc-patch
++ */
+ /*
+  *      uvc_driver.c  --  USB Video Class driver
+  *
+@@ -38,2 +43,5 @@
+ unsigned int uvc_timeout_param = UVC_CTRL_STREAMING_TIMEOUT;
++int uvc_stream_recovery_param = -1;
++unsigned int uvc_recovery_timeout_param;	/* 0 = auto (frame-interval based) */
++unsigned int uvc_recovery_settle_param = 10;
+ 
+@@ -194,6 +202,8 @@
+ 
+ static void uvc_stream_delete(struct uvc_streaming *stream)
+ {
++	uvc_video_recovery_cleanup(stream);
++
+ 	if (stream->async_wq)
+ 		destroy_workqueue(stream->async_wq);
+ 
+@@ -220,6 +230,7 @@
+ 	stream->dev = dev;
+ 	stream->intf = usb_get_intf(intf);
+ 	stream->intfnum = intf->cur_altsetting->desc.bInterfaceNumber;
++	uvc_video_recovery_init(stream);
+ 
+ 	/* Allocate a stream specific work queue for asynchronous tasks. */
+ 	stream->async_wq = alloc_workqueue("uvcvideo", WQ_UNBOUND | WQ_HIGHPRI,
+@@ -312,6 +323,18 @@
+ 
  				format->bpp = DIV_ROUND_UP(8 * n, div);
  			}
- 		}
-
++		}
++
 +		/*
 +		 * Chrome and other V4L2 capture consumers reject UYVY but
 +		 * accept YUYV. The two differ only by byte order within each
@@ -72,41 +182,63 @@ uvcvideo.h が GPL-2.0-only のため、パッチ全体を GPL-2.0-only で配�
 +		if (format->fcc == V4L2_PIX_FMT_UYVY) {
 +			format->fcc = V4L2_PIX_FMT_YUYV;
 +			format->flags |= UVC_FMT_FLAG_BSWAP16;
-+		}
-+
- 		if (buffer[2] == UVC_VS_FORMAT_UNCOMPRESSED) {
- 			ftype = UVC_VS_FRAME_UNCOMPRESSED;
- 		} else {
-@@ -781,6 +793,14 @@
- 			streaming->maxpsize = psize;
- 	}
+ 		}
  
+ 		if (buffer[2] == UVC_VS_FORMAT_UNCOMPRESSED) {
+@@ -778,4 +801,13 @@
+ 		if (psize > streaming->maxpsize)
+ 			streaming->maxpsize = psize;
++	}
++
 +	/* Apply quirks for devices that report zero maxpsize */
 +	if (streaming->maxpsize == 0) {
 +		pr_info("uvcvideo: Detected maxpsize=0, applying compatibility quirks\n");
 +		dev->quirks |= UVC_QUIRK_IGNORE_ZERO_MAXPSIZE
 +			    | UVC_QUIRK_IGNORE_GET_CUR
-+			    | UVC_QUIRK_PROBE_MINMAX;
-+	}
-+
- 	list_add_tail(&streaming->list, &dev->streams);
- 	return 0;
++			    | UVC_QUIRK_PROBE_MINMAX
++			    | UVC_QUIRK_STREAM_RECOVERY;
+ 	}
  
-@@ -2529,7 +2549,11 @@
+@@ -2485,6 +2517,15 @@
+ MODULE_PARM_DESC(trace, "Trace level bitmask");
+ module_param_named(timeout, uvc_timeout_param, uint, 0644);
+ MODULE_PARM_DESC(timeout, "Streaming control requests timeout");
++module_param_named(stream_recovery, uvc_stream_recovery_param, int, 0644);
++MODULE_PARM_DESC(stream_recovery,
++		 "In-driver stream stall recovery (-1=auto/quirk, 0=off, 1=force on)");
++module_param_named(recovery_timeout_ms, uvc_recovery_timeout_param, uint, 0644);
++MODULE_PARM_DESC(recovery_timeout_ms,
++		 "Stream recovery no-completion watchdog timeout (ms, 0=auto: 4x frame interval clamped to 30..1000)");
++module_param_named(recovery_settle_ms, uvc_recovery_settle_param, uint, 0644);
++MODULE_PARM_DESC(recovery_settle_ms,
++		 "Stream recovery settle delay between stream stop and restart (ms)");
+ 
+ /* ------------------------------------------------------------------------
+  * Driver initialization and cleanup
+@@ -2508,6 +2549,10 @@
+ 
+ static const struct uvc_device_info uvc_quirk_force_y8 = {
  	.quirks = UVC_QUIRK_FORCE_Y8,
- };
- 
-+static const struct uvc_device_info uvc_quirk_ignore_zero_maxpsize = {
-+	.quirks = UVC_QUIRK_IGNORE_ZERO_MAXPSIZE,
 +};
 +
++static const struct uvc_device_info uvc_quirk_ignore_zero_maxpsize = {
++	.quirks = UVC_QUIRK_IGNORE_ZERO_MAXPSIZE,
+ };
+ 
  #define UVC_INFO_QUIRK(q) (kernel_ulong_t)&(struct uvc_device_info){.quirks = q}
- #define UVC_INFO_META(m) (kernel_ulong_t)&(struct uvc_device_info) \
- 	{.meta_format = m}
-
 --- a/uvc/uvc_video.c
 +++ b/uvc/uvc_video.c
-@@ -430,6 +430,9 @@
+@@ -1,4 +1,9 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * Modified by Shingo Noguchi, 2026: USB camera compatibility quirks and
++ * in-driver stream recovery. Distributed under GPL-2.0-only; see
++ * uvc-modifications.patch at https://github.com/go-surgeons/uvc-patch
++ */
+ /*
+  *      uvc_video.c  --  USB Video Class driver - Video handling
+  *
+@@ -425,6 +430,9 @@
  	unsigned int i;
  	int ret;
  
@@ -116,7 +248,7 @@ uvcvideo.h が GPL-2.0-only のため、パッチ全体を GPL-2.0-only で配�
  	/*
  	 * Perform probing. The device should adjust the requested values
  	 * according to its capabilities. However, some devices, namely the
-@@ -438,6 +441,8 @@
+@@ -433,6 +441,8 @@
  	 * that reason, if the needed bandwidth exceeds the maximum available
  	 * bandwidth, try to lower the quality.
  	 */
@@ -125,7 +257,7 @@ uvcvideo.h が GPL-2.0-only のため、パッチ全体を GPL-2.0-only で配�
  	ret = uvc_set_video_ctrl(stream, probe, 1);
  	if (ret < 0)
  		goto done;
-@@ -455,19 +460,85 @@
+@@ -450,18 +460,84 @@
  	}
  
  	for (i = 0; i < 2; ++i) {
@@ -200,7 +332,7 @@ uvcvideo.h が GPL-2.0-only のため、パッチ全体を GPL-2.0-only で配�
  
  		if (probe->dwMaxPayloadTransferSize <= stream->maxpsize)
  			break;
- 
++
 +		/* Skip bandwidth check for devices with zero maxpsize quirk */
 +		if ((stream->dev->quirks & UVC_QUIRK_IGNORE_ZERO_MAXPSIZE) &&
 +		    stream->maxpsize == 0) {
@@ -210,11 +342,10 @@ uvcvideo.h が GPL-2.0-only のため、パッチ全体を GPL-2.0-only で配�
 +				"Skipping bandwidth check due to zero maxpsize\n");
 +			break;
 +		}
-+
+ 
  		if (stream->dev->quirks & UVC_QUIRK_PROBE_MINMAX) {
  			ret = -ENOSPC;
- 			goto done;
-@@ -481,6 +552,8 @@
+@@ -476,6 +552,8 @@
  	}
  
  done:
@@ -223,218 +354,7 @@ uvcvideo.h が GPL-2.0-only のため、パッチ全体を GPL-2.0-only で配�
  	return ret;
  }
  
-@@ -2226,6 +2299,36 @@
- 		usb_reset_device(stream->dev->udev);
- 	}
- 
-+	/*
-+	 * IGNORE_GET_CUR workaround: when the initial GET_CUR(PROBE) stalls, the
-+	 * device cannot be registered through the normal path. Synthesize a
-+	 * default probe control from the first format/frame descriptor so the
-+	 * V4L2 layer can still create /dev/video. Real negotiation happens
-+	 * later in uvc_probe_video() when an application sets a format.
-+	 */
-+	if (ret < 0 && (stream->dev->quirks & UVC_QUIRK_IGNORE_GET_CUR)) {
-+		dev_info(&stream->intf->dev,
-+			 "GET_CUR(PROBE) failed (%d), synthesizing defaults (UVC_QUIRK_IGNORE_GET_CUR)\n",
-+			 ret);
-+		memset(probe, 0, sizeof(*probe));
-+		if (stream->nformats > 0) {
-+			const struct uvc_format *fmt0 = &stream->formats[0];
-+
-+			probe->bFormatIndex = fmt0->index;
-+			if (fmt0->nframes > 0) {
-+				const struct uvc_frame *frm0 = &fmt0->frames[0];
-+
-+				probe->bFrameIndex = frm0->bFrameIndex;
-+				probe->dwFrameInterval = frm0->dwDefaultFrameInterval;
-+			}
-+		}
-+		probe->dwClockFrequency = stream->dev->clock_frequency;
-+		uvc_fixup_video_ctrl(stream, probe);
-+		if (probe->dwMaxPayloadTransferSize == 0)
-+			probe->dwMaxPayloadTransferSize = probe->dwMaxVideoFrameSize;
-+		ret = 0;
-+	}
-+
- 	if (ret < 0)
- 		return ret;
- 
---- a/uvc/uvc_queue.c
-+++ b/uvc/uvc_queue.c
-@@ -16,4 +16,5 @@
- #include <linux/vmalloc.h>
- #include <linux/wait.h>
- #include <media/videobuf2-v4l2.h>
-+#include <linux/swab.h>
- #include <media/videobuf2-vmalloc.h>
-@@ -153,8 +154,25 @@
- 	struct uvc_streaming *stream = uvc_queue_to_stream(queue);
- 	struct uvc_buffer *buf = uvc_vbuf_to_buffer(vbuf);
-
--	if (vb->state == VB2_BUF_STATE_DONE)
--		uvc_video_clock_update(stream, vbuf, buf);
-+	if (vb->state == VB2_BUF_STATE_DONE) {
-+		/*
-+		 * UYVY-as-YUYV: byte-swap each 16-bit unit of the frame so
-+		 * consumers (e.g. Chrome) receive correct YUYV. Done in the
-+		 * DQBUF path (buf_finish, always process context) rather than
-+		 * at frame completion, which can run in the URB completion
-+		 * softirq. buf_finish is registered only on the video queue,
-+		 * so no buffer-type guard is needed.
-+		 */
-+		if (buf->mem && stream->cur_format &&
-+		    (stream->cur_format->flags & UVC_FMT_FLAG_BSWAP16)) {
-+			u16 *p = buf->mem;
-+			unsigned int n = buf->bytesused / 2, i;
-+
-+			for (i = 0; i < n; i++)
-+				p[i] = swab16(p[i]);
-+		}
-+		uvc_video_clock_update(stream, vbuf, buf);
-+	}
- }
-
-
---- a/uvc/uvcvideo.h
-+++ b/uvc/uvcvideo.h
-@@ -83,6 +83,14 @@
- #define UVC_QUIRK_MSXU_META		0x00040000
- #define UVC_QUIRK_IGNORE_ZERO_MAXPSIZE	0x20000000
- #define UVC_QUIRK_IGNORE_GET_CUR	0x40000000
-+#define UVC_QUIRK_STREAM_RECOVERY	0x80000000
-+
-+/* stream->recovery.flags bit numbers */
-+#define UVC_RECOVERY_ACTIVE	0	/* recovery work scheduled/running */
-+#define UVC_RECOVERY_DEAD	1	/* gave up until next STREAMON */
-+#define UVC_RECOVERY_INJECT	2	/* debugfs stall injection armed */
-+#define UVC_RECOVERY_PENDING	3	/* recycled, awaiting payload to confirm */
-+#define UVC_RECOVERY_RESYNC	4	/* drop payloads until next frame boundary */
- 
- /* Format flags */
- #define UVC_FMT_FLAG_COMPRESSED		0x00000001
-@@ -479,6 +487,36 @@
- 	unsigned int frozen : 1;
- 	struct uvc_video_queue queue;
- 	struct workqueue_struct *async_wq;
-+
-+	/*
-+	 * STREAM_RECOVERY quirk: in-driver stream stall recovery
-+	 * (UVC_QUIRK_STREAM_RECOVERY / stream_recovery module param).
-+	 */
-+	struct {
-+		struct work_struct work;
-+		struct timer_list timer;
-+		unsigned long flags;		/* UVC_RECOVERY_* bit numbers */
-+		unsigned long last_complete;	/* jiffies of last decoded payload */
-+		unsigned long grace_until;	/* no-frame watchdog muted until then */
-+		int resync_fid;			/* FID latched while resyncing (-1 = none) */
-+		unsigned int resync_bounds;	/* frame boundaries seen while resyncing */
-+		unsigned long stall_jiffies;	/* when current stall was detected */
-+		unsigned int rounds;		/* recovery rounds since last good frame */
-+		bool enabled;			/* resolved at start_streaming */
-+		/*
-+		 * Cumulative recovery counters since device probe
-+		 * (stream interface lifetime),
-+		 * exposed read-only via debugfs "recovery_stats". Never
-+		 * reset at STREAMON; observers diff two reads.
-+		 */
-+		struct {
-+			atomic_t stalls_detected;
-+			atomic_t recycle_attempts;
-+			atomic_t recycle_recoveries;
-+			atomic_t giveups;
-+			atomic_t resync_drops_total;
-+		} stats;
-+	} recovery;
- 	void (*decode)(struct uvc_urb *uvc_urb, struct uvc_buffer *buf,
- 		       struct uvc_buffer *meta_buf);
- 
-@@ -667,6 +705,9 @@
- extern unsigned int uvc_dbg_param;
- extern unsigned int uvc_timeout_param;
- extern unsigned int uvc_hw_timestamps_param;
-+extern int uvc_stream_recovery_param;
-+extern unsigned int uvc_recovery_timeout_param;
-+extern unsigned int uvc_recovery_settle_param;
- 
- #define uvc_dbg(_dev, flag, fmt, ...)					\
- do {									\
-@@ -699,6 +740,7 @@
- struct uvc_buffer *uvc_queue_next_buffer(struct uvc_video_queue *queue,
- 					 struct uvc_buffer *buf);
- struct uvc_buffer *uvc_queue_get_current_buffer(struct uvc_video_queue *queue);
-+void uvc_queue_rewind_current_buffer(struct uvc_video_queue *queue);
- void uvc_queue_buffer_release(struct uvc_buffer *buf);
- static inline int uvc_queue_streaming(struct uvc_video_queue *queue)
- {
-@@ -723,6 +765,8 @@
- int uvc_video_init(struct uvc_streaming *stream);
- int uvc_video_suspend(struct uvc_streaming *stream);
- int uvc_video_resume(struct uvc_streaming *stream, int reset);
-+void uvc_video_recovery_init(struct uvc_streaming *stream);
-+void uvc_video_recovery_cleanup(struct uvc_streaming *stream);
- int uvc_video_start_streaming(struct uvc_streaming *stream);
- void uvc_video_stop_streaming(struct uvc_streaming *stream);
- int uvc_probe_video(struct uvc_streaming *stream,
---- a/uvc/uvc_driver.c
-+++ b/uvc/uvc_driver.c
-@@ -36,6 +36,9 @@
- static unsigned int uvc_quirks_param = -1;
- unsigned int uvc_dbg_param;
- unsigned int uvc_timeout_param = UVC_CTRL_STREAMING_TIMEOUT;
-+int uvc_stream_recovery_param = -1;
-+unsigned int uvc_recovery_timeout_param;	/* 0 = auto (frame-interval based) */
-+unsigned int uvc_recovery_settle_param = 10;
- 
- static struct usb_driver uvc_driver;
- 
-@@ -185,6 +188,8 @@
- 
- static void uvc_stream_delete(struct uvc_streaming *stream)
- {
-+	uvc_video_recovery_cleanup(stream);
-+
- 	if (stream->async_wq)
- 		destroy_workqueue(stream->async_wq);
- 
-@@ -207,6 +212,7 @@
- 	stream->dev = dev;
- 	stream->intf = usb_get_intf(intf);
- 	stream->intfnum = intf->cur_altsetting->desc.bInterfaceNumber;
-+	uvc_video_recovery_init(stream);
- 
- 	/* Allocate a stream specific work queue for asynchronous tasks. */
- 	stream->async_wq = alloc_workqueue("uvcvideo", WQ_UNBOUND | WQ_HIGHPRI,
-@@ -798,7 +804,8 @@
- 		pr_info("uvcvideo: Detected maxpsize=0, applying compatibility quirks\n");
- 		dev->quirks |= UVC_QUIRK_IGNORE_ZERO_MAXPSIZE
- 			    | UVC_QUIRK_IGNORE_GET_CUR
--			    | UVC_QUIRK_PROBE_MINMAX;
-+			    | UVC_QUIRK_PROBE_MINMAX
-+			    | UVC_QUIRK_STREAM_RECOVERY;
- 	}
- 
- 	list_add_tail(&streaming->list, &dev->streams);
-@@ -2524,6 +2531,15 @@
- MODULE_PARM_DESC(trace, "Trace level bitmask");
- module_param_named(timeout, uvc_timeout_param, uint, 0644);
- MODULE_PARM_DESC(timeout, "Streaming control requests timeout");
-+module_param_named(stream_recovery, uvc_stream_recovery_param, int, 0644);
-+MODULE_PARM_DESC(stream_recovery,
-+		 "In-driver stream stall recovery (-1=auto/quirk, 0=off, 1=force on)");
-+module_param_named(recovery_timeout_ms, uvc_recovery_timeout_param, uint, 0644);
-+MODULE_PARM_DESC(recovery_timeout_ms,
-+		 "Stream recovery no-completion watchdog timeout (ms, 0=auto: 4x frame interval clamped to 30..1000)");
-+module_param_named(recovery_settle_ms, uvc_recovery_settle_param, uint, 0644);
-+MODULE_PARM_DESC(recovery_settle_ms,
-+		 "Stream recovery settle delay between stream stop and restart (ms)");
- 
- /* ------------------------------------------------------------------------
-  * Driver initialization and cleanup
---- a/uvc/uvc_video.c
-+++ b/uvc/uvc_video.c
-@@ -1187,6 +1187,61 @@
+@@ -1134,6 +1212,61 @@
   */
  
  /*
@@ -496,7 +416,7 @@ uvcvideo.h が GPL-2.0-only のため、パッチ全体を GPL-2.0-only で配�
   * Video payload decoding is handled by uvc_video_decode_start(),
   * uvc_video_decode_data() and uvc_video_decode_end().
   *
-@@ -1261,6 +1316,25 @@
+@@ -1270,6 +1403,25 @@
  	 */
  	if (buf == NULL) {
  		stream->last_fid = fid;
@@ -522,26 +442,25 @@ uvcvideo.h が GPL-2.0-only のため、パッチ全体を GPL-2.0-only で配�
  		return -ENODATA;
  	}
  
-@@ -1394,6 +1468,8 @@
+@@ -1369,6 +1521,8 @@
+ 
  	if (len <= 0)
  		return;
- 
-+	uvc_recovery_frame(uvc_urb->stream);
 +
++	uvc_recovery_frame(uvc_urb->stream);
+ 
  	maxlen = buf->length - buf->bytesused;
  
- 	/* Take a buffer reference for async work. */
-@@ -1758,6 +1834,295 @@
+@@ -1735,6 +1889,291 @@
  	urb->transfer_buffer_length = stream->urb_size - len;
  }
  
 +/* ------------------------------------------------------------------------
 + * STREAM_RECOVERY quirk: in-driver stream stall recovery
 + *
-+ * Affected cameras wedge: URB completions stop, silently. Field
-+ * observation (9h, 56 natural wedges, usbmon-corroborated) found no errored
-+ * completion before or during any episode — the wedge is a silent stop, not
-+ * an error burst — so detection is a no-frame watchdog timer only. Recover
++ * Affected cameras wedge: URB completions stop, silently, with no errored
++ * completion before or during the episode. The wedge is a silent stop, not
++ * an error burst, so detection is a no-frame watchdog timer only. Recover
 + * transparently to userspace:
 + *   recycle the stream (suspend/resume-equivalent) from a work item;
 + *   if that keeps failing, give up and cancel the queue so userspace
@@ -553,22 +472,20 @@ uvcvideo.h が GPL-2.0-only のため、パッチ全体を GPL-2.0-only で配�
 +/*
 + * Auto timeout (recovery_timeout_ms=0): 4 frame intervals, clamped to
 + * 30..1000ms. Healthy payload gaps are quantized in frame intervals (frame
-+ * skips); the longest steady-state gap seen on the bus in the field is
-+ * ~2.4 intervals (40.2ms at 60fps, 55min of usbmon around 37 natural
-+ * wedges), while a wedge never self-heals, so 4 intervals separates the
-+ * two cleanly at any frame rate and low-fps modes scale automatically.
++ * skips) and stay well under 4 intervals, while a wedge never self-heals,
++ * so 4 intervals separates the two at any frame rate and low-fps modes
++ * scale automatically.
 + */
 +#define UVC_RECOVERY_TIMEOUT_FI		4	/* auto timeout, frame intervals */
 +#define UVC_RECOVERY_TIMEOUT_MIN_MS	30
 +#define UVC_RECOVERY_TIMEOUT_MAX_MS	1000
 +/*
 + * Mute the no-frame watchdog for this long after STREAMON and after each
-+ * recovery recycle. The camera needs ~250-300ms from (re)commit to the first
-+ * payload, so a sub-300ms recovery_timeout_ms would otherwise re-trigger
-+ * before the stream can come up and burn the whole round budget on a
-+ * healthy device (observed: 11 rounds -> DEAD within 4s of STREAMON at
-+ * timeout=100ms). Mirrors the grace-period reset step of the userspace
-+ * lightweight recovery this recovery is modeled on.
++ * recovery recycle. The first payload after a (re)commit arrives later than
++ * a short recovery_timeout_ms, which would otherwise re-trigger before the
++ * stream can come up and burn the whole round budget on a healthy device.
++ * Mirrors the grace-period reset step of the userspace lightweight recovery
++ * this recovery is modeled on.
 + */
 +#define UVC_RECOVERY_GRACE_MS		1000
 +
@@ -645,8 +562,7 @@ uvcvideo.h が GPL-2.0-only のため、パッチ全体を GPL-2.0-only で配�
 +	}
 +
 +	/* Poll at a quarter of the timeout so re-arm granularity stays a
-+	 * small fraction of the detection latency (was a flat 100ms floor,
-+	 * which dominated detection at timeout<=100ms: 119-204ms measured). */
++	 * small fraction of the detection latency. */
 +	mod_timer(&stream->recovery.timer,
 +		  jiffies + msecs_to_jiffies(max(timeout / 4, 10u)));
 +}
@@ -827,7 +743,7 @@ uvcvideo.h が GPL-2.0-only のため、パッチ全体を GPL-2.0-only で配�
  static void uvc_video_complete(struct urb *urb)
  {
  	struct uvc_urb *uvc_urb = urb->context;
-@@ -1772,8 +2137,46 @@
+@@ -1749,8 +2188,46 @@
  
  	switch (urb->status) {
  	case 0:
@@ -856,10 +772,10 @@ uvcvideo.h が GPL-2.0-only のため、パッチ全体を GPL-2.0-only で配�
 +		 * keeps the URB pool intact: without it every transient error
 +		 * would permanently leak one of the URBs until frames stop and
 +		 * the recovery recycle rebuilds all of them. No error-side
-+		 * detection, counter or backoff exists on purpose: field
-+		 * observation (9h, 56 natural wedges) never saw an errored
-+		 * completion. If the resubmit fails, the URB dies quietly and
-+		 * the no-frame watchdog covers the fallout.
++		 * detection, counter or backoff exists on purpose: a wedge
++		 * arrives without an errored completion. If the resubmit fails,
++		 * the URB dies quietly and the no-frame watchdog covers the
++		 * fallout.
 +		 *
 +		 * Raw usb_submit_urb, not the uvc_submit_urb helper: the helper
 +		 * does not exist on 6.16+, and its extra sync_for_device is not
@@ -874,7 +790,44 @@ uvcvideo.h が GPL-2.0-only のため、パッチ全体を GPL-2.0-only で配�
  	default:
  		dev_warn(&stream->intf->dev,
  			 "Non-zero status (%d) in video completion handler.\n",
-@@ -2405,9 +2808,32 @@
+@@ -2313,6 +2790,36 @@
+ 		usb_reset_device(stream->dev->udev);
+ 	}
+ 
++	/*
++	 * IGNORE_GET_CUR workaround: when the initial GET_CUR(PROBE) stalls, the
++	 * device cannot be registered through the normal path. Synthesize a
++	 * default probe control from the first format/frame descriptor so the
++	 * V4L2 layer can still create /dev/video. Real negotiation happens
++	 * later in uvc_probe_video() when an application sets a format.
++	 */
++	if (ret < 0 && (stream->dev->quirks & UVC_QUIRK_IGNORE_GET_CUR)) {
++		dev_info(&stream->intf->dev,
++			 "GET_CUR(PROBE) failed (%d), synthesizing defaults (UVC_QUIRK_IGNORE_GET_CUR)\n",
++			 ret);
++		memset(probe, 0, sizeof(*probe));
++		if (stream->nformats > 0) {
++			const struct uvc_format *fmt0 = &stream->formats[0];
++
++			probe->bFormatIndex = fmt0->index;
++			if (fmt0->nframes > 0) {
++				const struct uvc_frame *frm0 = &fmt0->frames[0];
++
++				probe->bFrameIndex = frm0->bFrameIndex;
++				probe->dwFrameInterval = frm0->dwDefaultFrameInterval;
++			}
++		}
++		probe->dwClockFrequency = stream->dev->clock_frequency;
++		uvc_fixup_video_ctrl(stream, probe);
++		if (probe->dwMaxPayloadTransferSize == 0)
++			probe->dwMaxPayloadTransferSize = probe->dwMaxVideoFrameSize;
++		ret = 0;
++	}
++
+ 	if (ret < 0)
+ 		return ret;
+ 
+@@ -2389,9 +2896,32 @@
  	if (ret < 0)
  		goto error_commit;
  
@@ -908,7 +861,7 @@ uvcvideo.h が GPL-2.0-only のため、パッチ全体を GPL-2.0-only で配�
  
  	return 0;
  
-@@ -2421,6 +2847,17 @@
+@@ -2405,26 +2935,37 @@
  
  void uvc_video_stop_streaming(struct uvc_streaming *stream)
  {
@@ -926,9 +879,72 @@ uvcvideo.h が GPL-2.0-only のため、パッチ全体を GPL-2.0-only で配�
  	uvc_video_stop_transfer(stream, 1);
  
  	if (stream->intf->num_altsetting > 1) {
+ 		usb_set_interface(stream->dev->udev, stream->intfnum, 0);
+ 	} else {
+ 		/*
+ 		 * UVC doesn't specify how to inform a bulk-based device
+ 		 * when the video stream is stopped. Windows sends a
+ 		 * CLEAR_FEATURE(HALT) request to the video streaming
+ 		 * bulk endpoint, mimic the same behaviour.
+ 		 */
+ 		unsigned int epnum = stream->header.bEndpointAddress
+ 				   & USB_ENDPOINT_NUMBER_MASK;
+ 		unsigned int dir = stream->header.bEndpointAddress
+ 				 & USB_ENDPOINT_DIR_MASK;
+ 		unsigned int pipe;
+ 
+ 		pipe = usb_sndbulkpipe(stream->dev->udev, epnum) | dir;
+ 		usb_clear_halt(stream->dev->udev, pipe);
+ 	}
+ 
+ 	uvc_video_clock_cleanup(&stream->clock);
+ }
 --- a/uvc/uvc_queue.c
 +++ b/uvc/uvc_queue.c
-@@ -351,6 +351,30 @@
+@@ -1,4 +1,9 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * Modified by Shingo Noguchi, 2026: USB camera compatibility quirks and
++ * in-driver stream recovery. Distributed under GPL-2.0-only; see
++ * uvc-modifications.patch at https://github.com/go-surgeons/uvc-patch
++ */
+ /*
+  *      uvc_queue.c  --  USB Video Class driver - Buffers management
+  *
+@@ -16,6 +21,7 @@
+ #include <linux/vmalloc.h>
+ #include <linux/wait.h>
+ #include <media/videobuf2-v4l2.h>
++#include <linux/swab.h>
+ #include <media/videobuf2-vmalloc.h>
+ 
+ #include "uvcvideo.h"
+@@ -154,6 +160,23 @@
+ 	struct uvc_buffer *buf = uvc_vbuf_to_buffer(vbuf);
+ 
+-	if (vb->state == VB2_BUF_STATE_DONE)
++	if (vb->state == VB2_BUF_STATE_DONE) {
++		/*
++		 * UYVY-as-YUYV: byte-swap each 16-bit unit of the frame so
++		 * consumers (e.g. Chrome) receive correct YUYV. Done in the
++		 * DQBUF path (buf_finish, always process context) rather than
++		 * at frame completion, which can run in the URB completion
++		 * softirq. buf_finish is registered only on the video queue,
++		 * so no buffer-type guard is needed.
++		 */
++		if (buf->mem && stream->cur_format &&
++		    (stream->cur_format->flags & UVC_FMT_FLAG_BSWAP16)) {
++			u16 *p = buf->mem;
++			unsigned int n = buf->bytesused / 2, i;
++
++			for (i = 0; i < n; i++)
++				p[i] = swab16(p[i]);
++		}
+ 		uvc_video_clock_update(stream, vbuf, buf);
++	}
+ }
+ 
+@@ -452,6 +475,30 @@
  }
  
  /*
@@ -961,7 +977,17 @@ uvcvideo.h が GPL-2.0-only のため、パッチ全体を GPL-2.0-only で配�
   * Reuse a buffer through our internal queue without the need to 'prepare'.
 --- a/uvc/uvc_debugfs.c
 +++ b/uvc/uvc_debugfs.c
-@@ -64,6 +64,67 @@
+@@ -1,4 +1,9 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * Modified by Shingo Noguchi, 2026: USB camera compatibility quirks and
++ * in-driver stream recovery. Distributed under GPL-2.0-only; see
++ * uvc-modifications.patch at https://github.com/go-surgeons/uvc-patch
++ */
+ /*
+  *      uvc_debugfs.c --  USB Video Class driver - Debugging support
+  *
+@@ -64,6 +69,67 @@
  };
  
  /* -----------------------------------------------------------------------------
@@ -1029,7 +1055,7 @@ uvcvideo.h が GPL-2.0-only のため、パッチ全体を GPL-2.0-only で配�
   * Global and stream initialization/cleanup
   */
  
-@@ -85,6 +146,10 @@
+@@ -85,20 +151,24 @@
  
  	debugfs_create_file("stats", 0444, stream->debugfs_dir, stream,
  			    &uvc_debugfs_stats_fops);
@@ -1040,63 +1066,17 @@ uvcvideo.h が GPL-2.0-only のため、パッチ全体を GPL-2.0-only で配�
  }
  
  void uvc_debugfs_cleanup_stream(struct uvc_streaming *stream)
---- a/uvc/uvcvideo.h
-+++ b/uvc/uvcvideo.h
-@@ -1,4 +1,9 @@
- /* SPDX-License-Identifier: GPL-2.0 */
-+/*
-+ * Modified by Shingo Noguchi, 2026: USB camera compatibility quirks and
-+ * in-driver stream recovery. Distributed under GPL-2.0-only; see
-+ * uvc-modifications.patch at https://github.com/go-surgeons/uvc-patch
-+ */
- #ifndef _USB_VIDEO_H_
- #define _USB_VIDEO_H_
+ {
+ 	debugfs_remove_recursive(stream->debugfs_dir);
+ 	stream->debugfs_dir = NULL;
+ }
  
---- a/uvc/uvc_driver.c
-+++ b/uvc/uvc_driver.c
-@@ -1,4 +1,9 @@
- // SPDX-License-Identifier: GPL-2.0-or-later
-+/*
-+ * Modified by Shingo Noguchi, 2026: USB camera compatibility quirks and
-+ * in-driver stream recovery. Distributed under GPL-2.0-only; see
-+ * uvc-modifications.patch at https://github.com/go-surgeons/uvc-patch
-+ */
- /*
-  *      uvc_driver.c  --  USB Video Class driver
-  *
---- a/uvc/uvc_video.c
-+++ b/uvc/uvc_video.c
-@@ -1,4 +1,9 @@
- // SPDX-License-Identifier: GPL-2.0-or-later
-+/*
-+ * Modified by Shingo Noguchi, 2026: USB camera compatibility quirks and
-+ * in-driver stream recovery. Distributed under GPL-2.0-only; see
-+ * uvc-modifications.patch at https://github.com/go-surgeons/uvc-patch
-+ */
- /*
-  *      uvc_video.c  --  USB Video Class driver - Video handling
-  *
---- a/uvc/uvc_queue.c
-+++ b/uvc/uvc_queue.c
-@@ -1,4 +1,9 @@
- // SPDX-License-Identifier: GPL-2.0-or-later
-+/*
-+ * Modified by Shingo Noguchi, 2026: USB camera compatibility quirks and
-+ * in-driver stream recovery. Distributed under GPL-2.0-only; see
-+ * uvc-modifications.patch at https://github.com/go-surgeons/uvc-patch
-+ */
- /*
-  *      uvc_queue.c  --  USB Video Class driver - Buffers management
-  *
---- a/uvc/uvc_debugfs.c
-+++ b/uvc/uvc_debugfs.c
-@@ -1,4 +1,9 @@
- // SPDX-License-Identifier: GPL-2.0-or-later
-+/*
-+ * Modified by Shingo Noguchi, 2026: USB camera compatibility quirks and
-+ * in-driver stream recovery. Distributed under GPL-2.0-only; see
-+ * uvc-modifications.patch at https://github.com/go-surgeons/uvc-patch
-+ */
- /*
-  *      uvc_debugfs.c --  USB Video Class driver - Debugging support
-  *
+ void uvc_debugfs_init(void)
+ {
+ 	uvc_debugfs_root_dir = debugfs_create_dir("uvcvideo", usb_debug_root);
+ }
+ 
+ void uvc_debugfs_cleanup(void)
+ {
+ 	debugfs_remove_recursive(uvc_debugfs_root_dir);
+ }
