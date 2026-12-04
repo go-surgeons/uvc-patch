@@ -208,7 +208,7 @@ uvcvideo.h が GPL-2.0-only のため、パッチ全体を GPL-2.0-only で配�
 +		 "In-driver stream stall recovery (-1=auto/quirk, 0=off, 1=force on)");
 +module_param_named(recovery_timeout_ms, uvc_recovery_timeout_param, uint, 0644);
 +MODULE_PARM_DESC(recovery_timeout_ms,
-+		 "Stream recovery no-completion watchdog timeout (ms, 0=auto: 4x frame interval clamped to 30..1000)");
++		 "Stream recovery no-completion watchdog timeout (ms, 0=auto: 4x frame interval clamped to 200..1000)");
 +module_param_named(recovery_settle_ms, uvc_recovery_settle_param, uint, 0644);
 +MODULE_PARM_DESC(recovery_settle_ms,
 +		 "Stream recovery settle delay between stream stop and restart (ms)");
@@ -451,7 +451,7 @@ uvcvideo.h が GPL-2.0-only のため、パッチ全体を GPL-2.0-only で配�
  
  	maxlen = buf->length - buf->bytesused;
  
-@@ -1735,6 +1889,291 @@
+@@ -1735,6 +1889,294 @@
  	urb->transfer_buffer_length = stream->urb_size - len;
  }
  
@@ -471,13 +471,16 @@ uvcvideo.h が GPL-2.0-only のため、パッチ全体を GPL-2.0-only で配�
 +#define UVC_RECOVERY_MAX_ROUNDS		3	/* rounds without a good frame */
 +/*
 + * Auto timeout (recovery_timeout_ms=0): 4 frame intervals, clamped to
-+ * 30..1000ms. Healthy payload gaps are quantized in frame intervals (frame
++ * 200..1000ms. Healthy payload gaps are quantized in frame intervals (frame
 + * skips) and stay well under 4 intervals, while a wedge never self-heals,
-+ * so 4 intervals separates the two at any frame rate and low-fps modes
-+ * scale automatically.
++ * so 4 intervals separates the two and low-fps modes scale automatically.
++ * The floor covers devices that pause the stream for longer than 4 intervals
++ * while they handle a request on another interface and then resume on their
++ * own. Recycling such a device mid-pause makes its control requests fail,
++ * so the pause must not be taken for a wedge.
 + */
 +#define UVC_RECOVERY_TIMEOUT_FI		4	/* auto timeout, frame intervals */
-+#define UVC_RECOVERY_TIMEOUT_MIN_MS	30
++#define UVC_RECOVERY_TIMEOUT_MIN_MS	200
 +#define UVC_RECOVERY_TIMEOUT_MAX_MS	1000
 +/*
 + * Mute the no-frame watchdog for this long after STREAMON and after each
@@ -743,7 +746,7 @@ uvcvideo.h が GPL-2.0-only のため、パッチ全体を GPL-2.0-only で配�
  static void uvc_video_complete(struct urb *urb)
  {
  	struct uvc_urb *uvc_urb = urb->context;
-@@ -1749,8 +2188,46 @@
+@@ -1749,8 +2191,46 @@
  
  	switch (urb->status) {
  	case 0:
@@ -790,7 +793,7 @@ uvcvideo.h が GPL-2.0-only のため、パッチ全体を GPL-2.0-only で配�
  	default:
  		dev_warn(&stream->intf->dev,
  			 "Non-zero status (%d) in video completion handler.\n",
-@@ -2313,6 +2790,36 @@
+@@ -2313,6 +2793,36 @@
  		usb_reset_device(stream->dev->udev);
  	}
  
@@ -827,7 +830,7 @@ uvcvideo.h が GPL-2.0-only のため、パッチ全体を GPL-2.0-only で配�
  	if (ret < 0)
  		return ret;
  
-@@ -2389,9 +2896,32 @@
+@@ -2389,9 +2899,32 @@
  	if (ret < 0)
  		goto error_commit;
  
@@ -861,7 +864,7 @@ uvcvideo.h が GPL-2.0-only のため、パッチ全体を GPL-2.0-only で配�
  
  	return 0;
  
-@@ -2405,26 +2935,37 @@
+@@ -2405,26 +2938,37 @@
  
  void uvc_video_stop_streaming(struct uvc_streaming *stream)
  {
