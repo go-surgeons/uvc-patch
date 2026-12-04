@@ -1,6 +1,6 @@
 # uvc-patch
 
-Linux カーネル `uvcvideo` ドライバの互換性パッチ。`maxpsize=0` を報告する UVC カメラを検出し、帯域幅チェックの回避・`GET_CUR` の応答補正・ストリーム断の自動復帰を行う。
+Linux カーネル `uvcvideo` ドライバの互換性パッチ。`maxpsize=0` を報告する UVC カメラを検出し、帯域幅チェックの回避・`GET_CUR` の応答補正・ストリーム断の自動復帰・USB autosuspend の無効化を行う。
 
 検証済みのベースカーネルソース版は `.kernel-refs/` に記録している（Debian `linux-source-6.12`、Raspberry Pi `linux-source-6.18`）。
 

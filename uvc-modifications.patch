@@ -15,6 +15,8 @@ uvcvideo.h が GPL-2.0-only のため、パッチ全体を GPL-2.0-only で配�
        IGNORE_ZERO_MAXPSIZE  maxpsize==0 のとき帯域チェックをスキップ
        IGNORE_GET_CUR        GET_CUR(PROBE) の失敗・解像度書き換えを補正
        PROBE_MINMAX          GET_MIN/MAX(PROBE) の失敗を回避 (既存 quirk)
+       DISABLE_AUTOSUSPEND   USB autosuspend に入れない (既存 quirk。復帰直後の
+                             映像停止でデバイスがバスから落ちるのを防ぐ)
        STREAM_RECOVERY       無言フレーム断のドライバ内自動復帰を有効化
      dmesg: "uvcvideo: Detected maxpsize=0, applying compatibility quirks"
   2. UVC_URBS を 5 から 64 に拡張 (高帯域 bulk デバイスでの URB 枯渇による
@@ -185,21 +187,26 @@ uvcvideo.h が GPL-2.0-only のため、パッチ全体を GPL-2.0-only で配�
  		}
  
  		if (buffer[2] == UVC_VS_FORMAT_UNCOMPRESSED) {
-@@ -778,4 +801,13 @@
+@@ -778,4 +801,18 @@
  		if (psize > streaming->maxpsize)
  			streaming->maxpsize = psize;
 +	}
 +
-+	/* Apply quirks for devices that report zero maxpsize */
++	/*
++	 * Apply quirks for devices that report zero maxpsize. This runs from
++	 * uvc_parse_control(), before uvc_probe() decides whether to enable
++	 * autosuspend, so UVC_QUIRK_DISABLE_AUTOSUSPEND takes effect here.
++	 */
 +	if (streaming->maxpsize == 0) {
 +		pr_info("uvcvideo: Detected maxpsize=0, applying compatibility quirks\n");
 +		dev->quirks |= UVC_QUIRK_IGNORE_ZERO_MAXPSIZE
 +			    | UVC_QUIRK_IGNORE_GET_CUR
 +			    | UVC_QUIRK_PROBE_MINMAX
++			    | UVC_QUIRK_DISABLE_AUTOSUSPEND
 +			    | UVC_QUIRK_STREAM_RECOVERY;
  	}
  
-@@ -2485,6 +2517,15 @@
+@@ -2485,6 +2522,15 @@
  MODULE_PARM_DESC(trace, "Trace level bitmask");
  module_param_named(timeout, uvc_timeout_param, uint, 0644);
  MODULE_PARM_DESC(timeout, "Streaming control requests timeout");
@@ -215,7 +222,7 @@ uvcvideo.h が GPL-2.0-only のため、パッチ全体を GPL-2.0-only で配�
  
  /* ------------------------------------------------------------------------
   * Driver initialization and cleanup
-@@ -2508,6 +2549,10 @@
+@@ -2508,6 +2554,10 @@
  
  static const struct uvc_device_info uvc_quirk_force_y8 = {
  	.quirks = UVC_QUIRK_FORCE_Y8,
